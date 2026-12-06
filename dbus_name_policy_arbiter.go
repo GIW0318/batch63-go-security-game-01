@@ -1,11 +1,11 @@
 package task
 
 import (
+	"encoding/json"
 	"errors"
+	"sort"
 	"sync"
 )
-
-var errNotImplemented = errors.New("not implemented")
 
 // Errors reported while registering policy rules, moving name ownership and
 // adjudicating calls on the message bus.
@@ -121,13 +121,52 @@ type ArbiterStats struct {
 // DbusNamePolicyArbiter owns bus name ownership generations, the five-tuple
 // policy rule table and the pending call sequence.
 type DbusNamePolicyArbiter struct {
-	cfg ArbiterConfig
-	mu  sync.Mutex
+	cfg         ArbiterConfig
+	mu          sync.Mutex
+	names       map[string]*nameState
+	rules       []PolicyRule
+	pending     []pendingCall
+	nextID      uint64
+	delivered   uint64
+	rejected    uint64
+	invalidated uint64
+}
+
+type nameState struct {
+	Name       string
+	Owner      string
+	Phase      NamePhase
+	Generation int
+}
+
+type pendingCall struct {
+	CallID     uint64
+	Name       string
+	Owner      string
+	Generation int
+}
+
+const snapshotMagic = "dbus-name-policy-arbiter/v1"
+
+type snapshotFormat struct {
+	Magic       string        `json:"magic"`
+	Config      ArbiterConfig `json:"config"`
+	Rules       []PolicyRule  `json:"rules"`
+	Names       []nameState   `json:"names"`
+	Pending     []pendingCall `json:"pending"`
+	NextID      uint64        `json:"next_id"`
+	Delivered   uint64        `json:"delivered"`
+	Rejected    uint64        `json:"rejected"`
+	Invalidated uint64        `json:"invalidated"`
 }
 
 // NewDbusNamePolicyArbiter builds an empty arbiter with the given bounds.
 func NewDbusNamePolicyArbiter(cfg ArbiterConfig) *DbusNamePolicyArbiter {
-	return &DbusNamePolicyArbiter{cfg: cfg}
+	return &DbusNamePolicyArbiter{
+		cfg:    cfg,
+		names:  make(map[string]*nameState),
+		nextID: 1,
+	}
 }
 
 // Config returns the bounds the arbiter was built with.
@@ -137,62 +176,397 @@ func (a *DbusNamePolicyArbiter) Config() ArbiterConfig {
 
 // AddRule registers one policy rule and returns its index.
 func (a *DbusNamePolicyArbiter) AddRule(rule PolicyRule) (int, error) {
-	return 0, errNotImplemented
+	if rule.Class != ClassCall && rule.Class != ClassEavesdrop && rule.Class != ClassActivation {
+		return 0, ErrInvalidRequest
+	}
+	if rule.Receiver == "" {
+		return 0, ErrInvalidRequest
+	}
+	if (rule.Class == ClassEavesdrop || rule.Class == ClassActivation) && rule.Sender == "" {
+		return 0, ErrInvalidRequest
+	}
+	if a.fieldTooLong(rule.Sender) || a.fieldTooLong(rule.Receiver) ||
+		a.fieldTooLong(rule.Interface) || a.fieldTooLong(rule.Method) || a.fieldTooLong(rule.Path) {
+		return 0, ErrFieldTooLong
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if a.cfg.MaxRules > 0 && len(a.rules) >= a.cfg.MaxRules {
+		return 0, ErrRuleBudget
+	}
+	for _, existing := range a.rules {
+		if existing.Class == rule.Class &&
+			existing.Deny == rule.Deny &&
+			existing.Sender == rule.Sender &&
+			existing.Receiver == rule.Receiver &&
+			existing.Interface == rule.Interface &&
+			existing.Method == rule.Method &&
+			existing.Path == rule.Path {
+			return 0, ErrRuleExists
+		}
+	}
+	index := len(a.rules)
+	a.rules = append(a.rules, rule)
+	return index, nil
 }
 
 // Rules returns a copy of the registered policy rules in registration order.
 func (a *DbusNamePolicyArbiter) Rules() []PolicyRule {
-	return nil
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]PolicyRule(nil), a.rules...)
 }
 
 // Activate registers an activation request for an unowned bus name after
 // adjudicating it against the activation rule class.
 func (a *DbusNamePolicyArbiter) Activate(name, credential string) (Activation, error) {
-	return Activation{}, errNotImplemented
+	if name == "" || credential == "" {
+		return Activation{}, ErrInvalidRequest
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if state, ok := a.names[name]; ok {
+		switch state.Phase {
+		case PhaseOwned:
+			return Activation{}, ErrNameOwned
+		case PhasePendingActivation:
+			return Activation{}, ErrActivationPending
+		}
+	}
+
+	denied := false
+	allowed := false
+	for _, rule := range a.rules {
+		if rule.Class != ClassActivation || !a.matchesActivation(rule, credential, name) {
+			continue
+		}
+		if rule.Deny {
+			denied = true
+		} else {
+			allowed = true
+		}
+	}
+	if denied || !allowed {
+		return Activation{}, ErrActivationDenied
+	}
+
+	state := &nameState{
+		Name:       name,
+		Owner:      credential,
+		Phase:      PhasePendingActivation,
+		Generation: 1,
+	}
+	a.names[name] = state
+	return Activation{Name: name, Credential: credential, Generation: 1}, nil
 }
 
 // ConfirmActivation turns a pending activation into an owned name.
 func (a *DbusNamePolicyArbiter) ConfirmActivation(name string) (NameOwnership, error) {
-	return NameOwnership{}, errNotImplemented
+	if name == "" {
+		return NameOwnership{}, ErrNotPending
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, ok := a.names[name]
+	if !ok || state.Phase != PhasePendingActivation {
+		return NameOwnership{}, ErrNotPending
+	}
+	state.Phase = PhaseOwned
+	return NameOwnership{
+		Name:       state.Name,
+		Owner:      state.Owner,
+		Phase:      state.Phase,
+		Generation: state.Generation,
+	}, nil
 }
 
 // TransferName moves an owned name to a new owner and advances its generation.
 func (a *DbusNamePolicyArbiter) TransferName(name, newOwner string) (NameOwnership, error) {
-	return NameOwnership{}, errNotImplemented
+	if name == "" || newOwner == "" {
+		return NameOwnership{}, ErrInvalidRequest
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, ok := a.names[name]
+	if !ok || state.Phase != PhaseOwned {
+		return NameOwnership{}, ErrNameNotOwned
+	}
+	if state.Owner == newOwner {
+		return NameOwnership{}, ErrSameOwner
+	}
+
+	state.Generation++
+	state.Owner = newOwner
+	a.invalidateLocked(name)
+
+	return NameOwnership{
+		Name:       state.Name,
+		Owner:      state.Owner,
+		Phase:      state.Phase,
+		Generation: state.Generation,
+	}, nil
 }
 
 // ReleaseName clears ownership of a name and reports how many pending calls
 // were invalidated.
 func (a *DbusNamePolicyArbiter) ReleaseName(name string) (int, error) {
-	return 0, errNotImplemented
+	if name == "" {
+		return 0, ErrNameNotOwned
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, ok := a.names[name]
+	if !ok || state.Phase == PhaseUnowned {
+		return 0, ErrNameNotOwned
+	}
+
+	invalidated := a.invalidateLocked(name)
+	state.Phase = PhaseUnowned
+	state.Owner = ""
+	state.Generation = 0
+	return invalidated, nil
 }
 
 // LookupName returns the current ownership record of one name.
 func (a *DbusNamePolicyArbiter) LookupName(name string) (NameOwnership, bool) {
-	return NameOwnership{}, false
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, ok := a.names[name]
+	if !ok {
+		return NameOwnership{}, false
+	}
+	return NameOwnership{
+		Name:       state.Name,
+		Owner:      state.Owner,
+		Phase:      state.Phase,
+		Generation: state.Generation,
+	}, true
 }
 
 // RequestCall adjudicates one call or eavesdrop request.
 func (a *DbusNamePolicyArbiter) RequestCall(req CallRequest) (CallOutcome, error) {
-	return CallOutcome{}, errNotImplemented
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if req.Sender == "" || req.Receiver == "" || req.Interface == "" ||
+		req.Method == "" || req.Path == "" {
+		a.rejected++
+		return CallOutcome{}, ErrInvalidRequest
+	}
+	if req.Class != ClassCall && req.Class != ClassEavesdrop {
+		a.rejected++
+		return CallOutcome{}, ErrInvalidRequest
+	}
+
+	state, ok := a.names[req.Receiver]
+	if !ok || state.Phase != PhaseOwned {
+		a.rejected++
+		return CallOutcome{}, ErrNameNotOwned
+	}
+
+	if a.cfg.MaxFieldLength > 0 &&
+		(len(req.Sender) > a.cfg.MaxFieldLength || len(req.Receiver) > a.cfg.MaxFieldLength ||
+			len(req.Interface) > a.cfg.MaxFieldLength || len(req.Method) > a.cfg.MaxFieldLength ||
+			len(req.Path) > a.cfg.MaxFieldLength) {
+		a.rejected++
+		return CallOutcome{}, ErrFieldTooLong
+	}
+
+	if a.cfg.MaxPendingCalls > 0 && a.pendingCountLocked(req.Receiver) >= a.cfg.MaxPendingCalls {
+		a.rejected++
+		return CallOutcome{}, ErrPendingBudget
+	}
+
+	denied := false
+	allowed := false
+	for _, rule := range a.rules {
+		if rule.Class != req.Class || !a.matches(rule, req.Sender, req.Receiver) {
+			continue
+		}
+		if rule.Deny {
+			denied = true
+		} else {
+			allowed = true
+		}
+	}
+	if denied || !allowed {
+		a.rejected++
+		return CallOutcome{}, ErrCallDenied
+	}
+
+	call := pendingCall{
+		CallID:     a.nextID,
+		Name:       state.Name,
+		Owner:      state.Owner,
+		Generation: state.Generation,
+	}
+	a.nextID++
+	a.pending = append(a.pending, call)
+
+	return CallOutcome{
+		CallID:     call.CallID,
+		Name:       call.Name,
+		Owner:      call.Owner,
+		Generation: call.Generation,
+	}, nil
 }
 
 // DeliverNext hands over the oldest still valid pending call.
 func (a *DbusNamePolicyArbiter) DeliverNext() (Delivery, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for len(a.pending) > 0 {
+		call := a.pending[0]
+		a.pending = a.pending[1:]
+
+		state, ok := a.names[call.Name]
+		if !ok || state.Generation != call.Generation {
+			a.invalidated++
+			continue
+		}
+		a.delivered++
+		return Delivery{
+			CallID:     call.CallID,
+			Name:       call.Name,
+			Owner:      call.Owner,
+			Generation: call.Generation,
+		}, true
+	}
 	return Delivery{}, false
 }
 
 // Stats reports name, rule and call counters.
 func (a *DbusNamePolicyArbiter) Stats() ArbiterStats {
-	return ArbiterStats{}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	stats := ArbiterStats{
+		Names:        len(a.names),
+		PendingCalls: len(a.pending),
+		Delivered:    a.delivered,
+		Rejected:     a.rejected,
+		Invalidated:  a.invalidated,
+		Rules:        len(a.rules),
+	}
+	for _, state := range a.names {
+		if state.Phase == PhaseOwned {
+			stats.OwnedNames++
+		}
+	}
+	return stats
 }
 
 // Snapshot exports rules, name ownership records, pending calls and counters.
 func (a *DbusNamePolicyArbiter) Snapshot() ([]byte, error) {
-	return nil, errNotImplemented
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	names := make([]nameState, 0, len(a.names))
+	keys := make([]string, 0, len(a.names))
+	for key := range a.names {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		names = append(names, *a.names[key])
+	}
+
+	snapshot := snapshotFormat{
+		Magic:       snapshotMagic,
+		Config:      a.cfg,
+		Rules:       append([]PolicyRule(nil), a.rules...),
+		Names:       names,
+		Pending:     append([]pendingCall(nil), a.pending...),
+		NextID:      a.nextID,
+		Delivered:   a.delivered,
+		Rejected:    a.rejected,
+		Invalidated: a.invalidated,
+	}
+	return json.Marshal(snapshot)
 }
 
 // Restore replaces the whole arbiter state from a snapshot.
 func (a *DbusNamePolicyArbiter) Restore(data []byte) error {
-	return errNotImplemented
+	if len(data) == 0 {
+		return ErrBadSnapshot
+	}
+
+	var snapshot snapshotFormat
+	if err := json.Unmarshal(data, &snapshot); err != nil || snapshot.Magic != snapshotMagic {
+		return ErrBadSnapshot
+	}
+
+	names := make(map[string]*nameState, len(snapshot.Names))
+	for index := range snapshot.Names {
+		state := snapshot.Names[index]
+		names[state.Name] = &state
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	a.cfg = snapshot.Config
+	a.rules = append([]PolicyRule(nil), snapshot.Rules...)
+	a.names = names
+	a.pending = append([]pendingCall(nil), snapshot.Pending...)
+	a.nextID = snapshot.NextID
+	a.delivered = snapshot.Delivered
+	a.rejected = snapshot.Rejected
+	a.invalidated = snapshot.Invalidated
+	return nil
+}
+
+func (a *DbusNamePolicyArbiter) fieldTooLong(value string) bool {
+	return a.cfg.MaxFieldLength > 0 && len(value) > a.cfg.MaxFieldLength
+}
+
+func (a *DbusNamePolicyArbiter) matches(rule PolicyRule, sender, receiver string) bool {
+	if rule.Receiver != receiver {
+		return false
+	}
+	if rule.Sender != "" && rule.Sender != sender {
+		return false
+	}
+	return true
+}
+
+func (a *DbusNamePolicyArbiter) matchesActivation(rule PolicyRule, _ string, name string) bool {
+	return rule.Receiver == name
+}
+
+func (a *DbusNamePolicyArbiter) pendingCountLocked(name string) int {
+	count := 0
+	for _, call := range a.pending {
+		if call.Name == name {
+			count++
+		}
+	}
+	return count
+}
+
+func (a *DbusNamePolicyArbiter) invalidateLocked(name string) int {
+	kept := a.pending[:0]
+	invalidated := 0
+	for _, call := range a.pending {
+		if call.Name == name {
+			invalidated++
+			continue
+		}
+		kept = append(kept, call)
+	}
+	a.pending = kept
+	a.invalidated += uint64(invalidated)
+	return invalidated
 }
